@@ -1,6 +1,9 @@
-use std::sync::{
-    Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use anyhow::{Result, ensure};
@@ -11,13 +14,14 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::*;
-use crate::{Folder, Store, Telegram};
+use crate::{Folder, Message, Store, Telegram};
 
 #[derive(Default)]
 struct Fake {
     folders: Mutex<Option<Vec<Folder>>>,
     title_requests: Mutex<Vec<Vec<String>>>,
     reads: AtomicUsize,
+    searches: Mutex<Vec<(String, Option<i32>, usize)>>,
     sends: AtomicUsize,
 }
 
@@ -31,10 +35,7 @@ impl Telegram for Fake {
             .ok_or_else(|| anyhow::anyhow!("offline"))
     }
 
-    async fn chat_titles(
-        &self,
-        peers: &Peers,
-    ) -> Result<std::collections::BTreeMap<String, String>> {
+    async fn chat_titles(&self, peers: &Peers) -> Result<BTreeMap<String, String>> {
         self.title_requests
             .lock()
             .unwrap()
@@ -50,6 +51,28 @@ impl Telegram for Fake {
             next_before_message_id: None,
         })
     }
+    async fn search(
+        &self,
+        peer: InputPeer,
+        query: &str,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Page> {
+        self.searches
+            .lock()
+            .unwrap()
+            .push((query.to_owned(), before, limit));
+        ensure!(matches!(peer, InputPeer::Chat(x) if x.chat_id == 1));
+        Ok(Page {
+            messages: vec![Message {
+                message_id: if before.is_none() { 8 } else { 4 },
+                sent_at: "2026-01-01T00:00:00Z".into(),
+                text: Some(format!("Сообщение про {query}")),
+            }],
+            next_before_message_id: before.is_none().then_some(8),
+        })
+    }
+
     async fn send(&self, peer: InputPeer, text: String) -> Result<i32> {
         ensure!(matches!(peer, InputPeer::Chat(x) if x.chat_id == 1) && text == "hello");
         self.sends.fetch_add(1, Ordering::SeqCst);
@@ -69,7 +92,7 @@ fn folder(chats: impl IntoIterator<Item = (String, InputPeer)>) -> Folder {
     }
 }
 
-fn titles(peers: &Peers) -> std::collections::BTreeMap<String, String> {
+fn titles(peers: &Peers) -> BTreeMap<String, String> {
     peers
         .keys()
         .map(|key| (key.clone(), format!("Chat {}", &key["chat:".len()..])))
@@ -179,7 +202,11 @@ async fn only_approved_current_chats_can_be_read_or_written() {
         StatusCode::FORBIDDEN
     );
     let (_, tools) = request(&router, Some(&rw), None, "tools/list", json!({})).await;
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 3);
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    assert!(tools.iter().any(|tool| {
+        tool["name"] == "search_messages" && tool["annotations"]["readOnlyHint"] == true
+    }));
 
     let page = call(&router, &ro, "list_chats", json!({"limit":1})).await;
     assert_eq!(
@@ -274,6 +301,95 @@ async fn only_approved_current_chats_can_be_read_or_written() {
             .0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn search_uses_the_current_grant_and_pages_one_chat() {
+    let initial = folder([chat(1), chat(2)]);
+    let fake = Arc::new(Fake {
+        folders: Mutex::new(Some(vec![folder([chat(1), chat(3)])])),
+        ..Fake::default()
+    });
+    let store = Arc::new(Store::open(std::path::Path::new(":memory:")).await.unwrap());
+    let token = store
+        .issue(initial.id, initial.chats.as_ref().unwrap(), false)
+        .await
+        .unwrap();
+    let router = router(
+        App {
+            tg: fake.clone(),
+            store,
+        },
+        "mcp.example.com".into(),
+    );
+
+    for key in ["chat:2", "chat:3", "chat:100"] {
+        let response = call(
+            &router,
+            &token,
+            "search_messages",
+            json!({"chat_key":key,"query":"встречу"}),
+        )
+        .await;
+        assert!(response.to_string().contains("chat_not_found"));
+    }
+    for (arguments, error) in [
+        (
+            json!({"chat_key":"chat:1","query":"  "}),
+            "query must not be blank",
+        ),
+        (
+            json!({"chat_key":"chat:1","query":"встречу","limit":51}),
+            "limit out of range",
+        ),
+        (
+            json!({"chat_key":"chat:1","query":"встречу","before_message_id":0}),
+            "before_message_id must be positive",
+        ),
+    ] {
+        let response = call(&router, &token, "search_messages", arguments).await;
+        assert!(response.to_string().contains(error), "{response}");
+    }
+    assert!(fake.searches.lock().unwrap().is_empty());
+
+    let response = call(
+        &router,
+        &token,
+        "search_messages",
+        json!({"chat_key":"chat:1","query":"  встречу  ","limit":1}),
+    )
+    .await;
+    let first = &response["result"]["structuredContent"];
+    assert_eq!(first["messages"][0]["message_id"], 8);
+    assert_eq!(first["messages"][0]["text"], "Сообщение про встречу");
+    let cursor = &first["next_before_message_id"];
+    assert_eq!(*cursor, 8);
+
+    let response = call(
+        &router,
+        &token,
+        "search_messages",
+        json!({"chat_key":"chat:1","query":"встречу","before_message_id":cursor}),
+    )
+    .await;
+    let second = &response["result"]["structuredContent"];
+    assert_eq!(second["messages"][0]["message_id"], 4);
+    assert!(second["next_before_message_id"].is_null());
+
+    *fake.folders.lock().unwrap() = None;
+    let response = call(
+        &router,
+        &token,
+        "search_messages",
+        json!({"chat_key":"chat:1","query":"встречу"}),
+    )
+    .await;
+    assert!(response.to_string().contains("telegram_unavailable"));
+    assert_eq!(
+        *fake.searches.lock().unwrap(),
+        [("встречу".into(), None, 1), ("встречу".into(), Some(8), 20)]
+    );
+    assert!(fake.title_requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

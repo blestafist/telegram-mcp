@@ -6,7 +6,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use grammers_client::{Client, SignInError, client::ClientConfiguration, tl};
+use grammers_client::{
+    Client, SignInError,
+    client::{ClientConfiguration, MessageIter, SearchIter},
+    tl,
+};
 use grammers_mtsender::{ConnectionParams, NoRetries, SenderPool};
 use grammers_session::{storages::SqliteSession, types::PeerId};
 use tl::enums::{DialogFilter, InputPeer, TextWithEntities, Update, Updates};
@@ -270,45 +274,35 @@ impl Telegram for Live {
     }
 
     async fn read(&self, peer: InputPeer, before: Option<i32>, limit: usize) -> Result<Page> {
-        ensure!((1..=50).contains(&limit), "invalid history limit");
-        ensure!(before.is_none_or(|id| id > 0), "invalid history cursor");
         let (_, expected_peer) = direct_peer(&peer).context("unsupported Telegram peer")?;
-        let mut history = self
+        let history = self
             .client
             .iter_messages(peer)
             .offset_id(before.unwrap_or(0));
-        let mut messages: Vec<Message> = Vec::with_capacity(limit);
-        let mut previous = before;
-        let mut next_before_message_id = None;
-        while let Some(message) = history.next().await.context("read Telegram history")? {
-            let message_id = message.id();
-            ensure!(
-                message_id > 0 && previous.is_none_or(|id| message_id < id),
-                "invalid Telegram history order"
-            );
-            previous = Some(message_id);
-            if matches!(message.raw, tl::enums::Message::Empty(_)) {
-                continue;
-            }
-            ensure!(
-                message.peer_id() == expected_peer,
-                "unexpected Telegram history peer"
-            );
-            if messages.len() == limit {
-                next_before_message_id = messages.last().map(|message| message.message_id);
-                break;
-            }
-            let text = message.text();
-            messages.push(Message {
-                message_id,
-                sent_at: message.date().to_string(),
-                text: (!text.is_empty()).then(|| text.to_owned()),
-            });
-        }
-        Ok(Page {
-            messages,
-            next_before_message_id,
-        })
+        message_page(
+            MessageSource::History(history),
+            expected_peer,
+            before,
+            limit,
+        )
+        .await
+    }
+
+    async fn search(
+        &self,
+        peer: InputPeer,
+        query: &str,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Page> {
+        let (_, expected_peer) = direct_peer(&peer).context("unsupported Telegram peer")?;
+        ensure!(!query.trim().is_empty(), "invalid search query");
+        let matches = self
+            .client
+            .search_messages(peer)
+            .query(query)
+            .offset_id(before.unwrap_or(0));
+        message_page(MessageSource::Search(matches), expected_peer, before, limit).await
     }
 
     async fn send(&self, peer: InputPeer, text: String) -> Result<i32> {
@@ -349,6 +343,58 @@ impl Telegram for Live {
             .context("Telegram send unconfirmed")?;
         send_receipt(updates, random_id).context("Telegram send unconfirmed: missing message ID")
     }
+}
+
+enum MessageSource {
+    History(MessageIter),
+    Search(SearchIter),
+}
+
+async fn message_page(
+    mut source: MessageSource,
+    expected_peer: PeerId,
+    before: Option<i32>,
+    limit: usize,
+) -> Result<Page> {
+    ensure!((1..=50).contains(&limit), "invalid message limit");
+    ensure!(before.is_none_or(|id| id > 0), "invalid message cursor");
+    let mut messages: Vec<Message> = Vec::with_capacity(limit);
+    let mut previous = before;
+    let mut next_before_message_id = None;
+    while let Some(message) = match &mut source {
+        MessageSource::History(history) => history.next().await,
+        MessageSource::Search(matches) => matches.next().await,
+    }
+    .context("fetch Telegram messages")?
+    {
+        let message_id = message.id();
+        ensure!(
+            message_id > 0 && previous.is_none_or(|id| message_id < id),
+            "invalid Telegram message order"
+        );
+        previous = Some(message_id);
+        if matches!(message.raw, tl::enums::Message::Empty(_)) {
+            continue;
+        }
+        ensure!(
+            message.peer_id() == expected_peer,
+            "unexpected Telegram message peer"
+        );
+        if messages.len() == limit {
+            next_before_message_id = messages.last().map(|message| message.message_id);
+            break;
+        }
+        let text = message.text();
+        messages.push(Message {
+            message_id,
+            sent_at: message.date().to_string(),
+            text: (!text.is_empty()).then(|| text.to_owned()),
+        });
+    }
+    Ok(Page {
+        messages,
+        next_before_message_id,
+    })
 }
 
 #[cfg(test)]

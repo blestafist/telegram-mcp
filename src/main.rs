@@ -83,6 +83,13 @@ trait Telegram: Send + Sync {
     async fn folders(&self) -> Result<Vec<Folder>>;
     async fn chat_titles(&self, peers: &Peers) -> Result<BTreeMap<String, String>>;
     async fn read(&self, peer: InputPeer, before: Option<i32>, limit: usize) -> Result<Page>;
+    async fn search(
+        &self,
+        peer: InputPeer,
+        query: &str,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Page>;
     async fn send(&self, peer: InputPeer, text: String) -> Result<i32>;
 }
 
