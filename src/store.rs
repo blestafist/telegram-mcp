@@ -5,8 +5,6 @@ use libsql::{Builder, Connection, Row, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::Chat;
-
 pub(crate) struct Store(Mutex<Connection>);
 
 #[derive(Clone)]
@@ -38,7 +36,7 @@ impl Store {
     pub async fn issue(
         &self,
         folder_id: i32,
-        chats: &BTreeMap<String, Chat>,
+        chats: &BTreeMap<String, impl Sync>,
         can_send: bool,
     ) -> Result<String> {
         let mut bytes = [0; 32];
@@ -122,7 +120,10 @@ mod tests {
     #[tokio::test]
     async fn expired_tokens_are_rejected() {
         let store = Store::open(Path::new(":memory:")).await.unwrap();
-        let token = store.issue(2, &BTreeMap::new(), false).await.unwrap();
+        let token = store
+            .issue(2, &BTreeMap::<String, ()>::new(), false)
+            .await
+            .unwrap();
         assert!(store.authenticate(&token).await.unwrap().is_some());
         store
             .0

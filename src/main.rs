@@ -30,84 +30,39 @@ struct App {
 
 impl App {
     async fn folders(&self) -> Result<Vec<Folder>> {
-        tokio::time::timeout(TELEGRAM_TIMEOUT, async {
-            let mut folders = self.tg.folders().await?;
-            self.resolve_titles(&mut folders).await?;
-            Ok(folders)
-        })
-        .await?
+        tokio::time::timeout(TELEGRAM_TIMEOUT, self.tg.folders()).await?
     }
 
-    async fn approved_chats(&self, grant: &Grant) -> Result<Option<BTreeMap<String, Chat>>> {
-        tokio::time::timeout(TELEGRAM_TIMEOUT, async {
-            let Some(mut folder) = self
-                .tg
-                .folders()
-                .await?
-                .into_iter()
-                .find(|folder| folder.id == grant.folder_id)
-            else {
-                return Ok(None);
-            };
-            let Some(chats) = &mut folder.chats else {
-                return Ok(None);
-            };
-            chats.retain(|key, _| grant.chats.binary_search(key).is_ok());
-            self.resolve_titles(std::slice::from_mut(&mut folder))
-                .await?;
-            Ok(folder.chats)
-        })
-        .await?
-    }
-
-    async fn resolve_titles(&self, folders: &mut [Folder]) -> Result<()> {
-        let mut peers = BTreeMap::new();
-        for chats in folders.iter().filter_map(|folder| folder.chats.as_ref()) {
-            for (key, chat) in chats {
-                if let Some(previous) = peers.insert(key.as_str(), &chat.peer) {
-                    ensure!(previous == &chat.peer, "conflicting Telegram folder peers");
-                }
-            }
-        }
-        if peers.is_empty() {
-            return Ok(());
-        }
-        let titles = self
-            .tg
-            .titles(peers)
-            .await
-            .context("resolve Telegram folder peers")?;
-        for folder in folders {
-            if let Some(chats) = &mut folder.chats {
-                if chats.keys().any(|key| !titles.contains_key(key)) {
-                    folder.chats = None;
-                    continue;
-                }
-                for (key, chat) in chats {
-                    let title = &titles[key];
-                    chat.title = if title.trim().is_empty() {
-                        key.clone()
-                    } else {
-                        title.clone()
-                    };
-                }
-            }
-        }
-        Ok(())
+    async fn chat_titles(&self, peers: &Peers) -> Result<BTreeMap<String, String>> {
+        tokio::time::timeout(TELEGRAM_TIMEOUT, self.tg.chat_titles(peers)).await?
     }
 }
 
-#[derive(Clone)]
-struct Chat {
-    title: String,
-    peer: InputPeer,
-}
+type Peers = BTreeMap<String, InputPeer>;
 
 #[derive(Clone)]
-struct Folder {
+struct Folder<T = InputPeer> {
     id: i32,
     title: String,
-    chats: Option<BTreeMap<String, Chat>>,
+    chats: Option<BTreeMap<String, T>>,
+}
+
+impl Folder {
+    fn with_titles(self, titles: &BTreeMap<String, String>) -> Folder<String> {
+        Folder {
+            id: self.id,
+            title: self.title,
+            chats: self.chats.and_then(|chats| {
+                chats
+                    .into_keys()
+                    .map(|key| {
+                        let title = titles.get(&key)?.clone();
+                        Some((key, title))
+                    })
+                    .collect()
+            }),
+        }
+    }
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -126,17 +81,24 @@ struct Page {
 #[async_trait]
 trait Telegram: Send + Sync {
     async fn folders(&self) -> Result<Vec<Folder>>;
-    async fn titles(&self, peers: BTreeMap<&str, &InputPeer>) -> Result<BTreeMap<String, String>>;
+    async fn chat_titles(&self, peers: &Peers) -> Result<BTreeMap<String, String>>;
     async fn read(&self, peer: InputPeer, before: Option<i32>, limit: usize) -> Result<Page>;
+    async fn search(
+        &self,
+        peer: InputPeer,
+        query: &str,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Page>;
     async fn send(&self, peer: InputPeer, text: String) -> Result<i32>;
 }
 
-fn snapshot(folder: &Folder) -> String {
+fn snapshot(folder: &Folder<String>) -> String {
     let mut digest = Sha256::new();
     digest.update(folder.id.to_be_bytes());
     if let Some(chats) = &folder.chats {
-        for (key, chat) in chats {
-            for value in [key, &chat.title] {
+        for (key, title) in chats {
+            for value in [key, title] {
                 digest.update(value.len().to_be_bytes());
                 digest.update(value.as_bytes());
             }

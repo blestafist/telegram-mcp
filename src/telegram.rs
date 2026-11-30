@@ -6,12 +6,16 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use grammers_client::{Client, SignInError, client::ClientConfiguration, tl};
+use grammers_client::{
+    Client, SignInError,
+    client::{ClientConfiguration, MessageIter, SearchIter},
+    tl,
+};
 use grammers_mtsender::{ConnectionParams, NoRetries, SenderPool};
 use grammers_session::{storages::SqliteSession, types::PeerId};
 use tl::enums::{DialogFilter, InputPeer, TextWithEntities, Update, Updates};
 
-use crate::{Chat, Folder, Message, Page, Telegram};
+use crate::{Folder, Message, Page, Peers, Telegram};
 
 pub(crate) struct Live {
     client: Client,
@@ -105,7 +109,7 @@ fn chat_key(peer: &InputPeer) -> Option<String> {
     Some(format!("{kind}:{}", id.bare_id()?))
 }
 
-fn explicit_members(filter: &tl::types::DialogFilter) -> Option<BTreeMap<String, Chat>> {
+fn explicit_members(filter: &tl::types::DialogFilter) -> Option<Peers> {
     if filter.contacts
         || filter.non_contacts
         || filter.groups
@@ -122,24 +126,16 @@ fn explicit_members(filter: &tl::types::DialogFilter) -> Option<BTreeMap<String,
         .iter()
         .map(chat_key)
         .collect::<Option<BTreeSet<_>>>()?;
-    let mut members = BTreeMap::<String, Chat>::new();
+    let mut members = Peers::new();
     for peer in filter.include_peers.iter().chain(&filter.pinned_peers) {
         let key = chat_key(peer)?;
         if excluded.contains(&key) {
             continue;
         }
-        if let Some(existing) = members.get(&key) {
-            if &existing.peer != peer {
-                return None;
-            }
-        } else {
-            members.insert(
-                key,
-                Chat {
-                    title: String::new(),
-                    peer: peer.clone(),
-                },
-            );
+        if let Some(existing) = members.insert(key, peer.clone())
+            && existing != *peer
+        {
+            return None;
         }
     }
     Some(members)
@@ -191,11 +187,10 @@ impl Telegram for Live {
             folders.iter().all(|folder| ids.insert(folder.id)),
             "duplicate Telegram folder ID"
         );
-
         Ok(folders)
     }
 
-    async fn titles(&self, peers: BTreeMap<&str, &InputPeer>) -> Result<BTreeMap<String, String>> {
+    async fn chat_titles(&self, peers: &Peers) -> Result<BTreeMap<String, String>> {
         let mut users = Vec::new();
         let mut groups = Vec::new();
         let mut channels = Vec::new();
@@ -218,7 +213,6 @@ impl Telegram for Live {
             }
         }
 
-        // Request metadata only for supported folders' explicit members, after exclusions.
         let mut titles = BTreeMap::new();
         for chunk in users.chunks(100) {
             for user in self
@@ -270,50 +264,45 @@ impl Telegram for Live {
                 }
             }
         }
-        titles.retain(|key, _| peers.contains_key(key.as_str()));
+        titles.retain(|key, title| {
+            if title.trim().is_empty() {
+                title.clone_from(key);
+            }
+            peers.contains_key(key)
+        });
         Ok(titles)
     }
 
     async fn read(&self, peer: InputPeer, before: Option<i32>, limit: usize) -> Result<Page> {
-        ensure!((1..=50).contains(&limit), "invalid history limit");
-        ensure!(before.is_none_or(|id| id > 0), "invalid history cursor");
         let (_, expected_peer) = direct_peer(&peer).context("unsupported Telegram peer")?;
-        let mut history = self
+        let history = self
             .client
             .iter_messages(peer)
             .offset_id(before.unwrap_or(0));
-        let mut messages: Vec<Message> = Vec::with_capacity(limit);
-        let mut previous = before;
-        let mut next_before_message_id = None;
-        while let Some(message) = history.next().await.context("read Telegram history")? {
-            let message_id = message.id();
-            ensure!(
-                message_id > 0 && previous.is_none_or(|id| message_id < id),
-                "invalid Telegram history order"
-            );
-            previous = Some(message_id);
-            if matches!(message.raw, tl::enums::Message::Empty(_)) {
-                continue;
-            }
-            ensure!(
-                message.peer_id() == expected_peer,
-                "unexpected Telegram history peer"
-            );
-            if messages.len() == limit {
-                next_before_message_id = messages.last().map(|message| message.message_id);
-                break;
-            }
-            let text = message.text();
-            messages.push(Message {
-                message_id,
-                sent_at: message.date().to_string(),
-                text: (!text.is_empty()).then(|| text.to_owned()),
-            });
-        }
-        Ok(Page {
-            messages,
-            next_before_message_id,
-        })
+        message_page(
+            MessageSource::History(history),
+            expected_peer,
+            before,
+            limit,
+        )
+        .await
+    }
+
+    async fn search(
+        &self,
+        peer: InputPeer,
+        query: &str,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Page> {
+        let (_, expected_peer) = direct_peer(&peer).context("unsupported Telegram peer")?;
+        ensure!(!query.trim().is_empty(), "invalid search query");
+        let matches = self
+            .client
+            .search_messages(peer)
+            .query(query)
+            .offset_id(before.unwrap_or(0));
+        message_page(MessageSource::Search(matches), expected_peer, before, limit).await
     }
 
     async fn send(&self, peer: InputPeer, text: String) -> Result<i32> {
@@ -354,6 +343,58 @@ impl Telegram for Live {
             .context("Telegram send unconfirmed")?;
         send_receipt(updates, random_id).context("Telegram send unconfirmed: missing message ID")
     }
+}
+
+enum MessageSource {
+    History(MessageIter),
+    Search(SearchIter),
+}
+
+async fn message_page(
+    mut source: MessageSource,
+    expected_peer: PeerId,
+    before: Option<i32>,
+    limit: usize,
+) -> Result<Page> {
+    ensure!((1..=50).contains(&limit), "invalid message limit");
+    ensure!(before.is_none_or(|id| id > 0), "invalid message cursor");
+    let mut messages: Vec<Message> = Vec::with_capacity(limit);
+    let mut previous = before;
+    let mut next_before_message_id = None;
+    while let Some(message) = match &mut source {
+        MessageSource::History(history) => history.next().await,
+        MessageSource::Search(matches) => matches.next().await,
+    }
+    .context("fetch Telegram messages")?
+    {
+        let message_id = message.id();
+        ensure!(
+            message_id > 0 && previous.is_none_or(|id| message_id < id),
+            "invalid Telegram message order"
+        );
+        previous = Some(message_id);
+        if matches!(message.raw, tl::enums::Message::Empty(_)) {
+            continue;
+        }
+        ensure!(
+            message.peer_id() == expected_peer,
+            "unexpected Telegram message peer"
+        );
+        if messages.len() == limit {
+            next_before_message_id = messages.last().map(|message| message.message_id);
+            break;
+        }
+        let text = message.text();
+        messages.push(Message {
+            message_id,
+            sent_at: message.date().to_string(),
+            text: (!text.is_empty()).then(|| text.to_owned()),
+        });
+    }
+    Ok(Page {
+        messages,
+        next_before_message_id,
+    })
 }
 
 #[cfg(test)]
