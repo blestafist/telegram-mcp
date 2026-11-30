@@ -16,6 +16,7 @@ use crate::{Folder, Store, Telegram};
 #[derive(Default)]
 struct Fake {
     folders: Mutex<Option<Vec<Folder>>>,
+    title_requests: Mutex<Vec<Vec<String>>>,
     reads: AtomicUsize,
     sends: AtomicUsize,
 }
@@ -29,6 +30,19 @@ impl Telegram for Fake {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("offline"))
     }
+
+    async fn chat_titles(
+        &self,
+        peers: &Peers,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        self.title_requests
+            .lock()
+            .unwrap()
+            .push(peers.keys().cloned().collect());
+        ensure!(!peers.contains_key("chat:100"), "metadata unavailable");
+        Ok(titles(peers))
+    }
+
     async fn read(&self, _: InputPeer, _: Option<i32>, _: usize) -> Result<Page> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(Page {
@@ -43,22 +57,28 @@ impl Telegram for Fake {
     }
 }
 
-fn chat(id: i64) -> (String, Chat) {
-    (
-        format!("chat:{id}"),
-        Chat {
-            title: format!("Chat {id}"),
-            peer: InputPeerChat { chat_id: id }.into(),
-        },
-    )
+fn chat(id: i64) -> (String, InputPeer) {
+    (format!("chat:{id}"), InputPeerChat { chat_id: id }.into())
 }
 
-fn folder(chats: impl IntoIterator<Item = (String, Chat)>) -> Folder {
+fn folder(chats: impl IntoIterator<Item = (String, InputPeer)>) -> Folder {
     Folder {
         id: 2,
         title: "IM".into(),
         chats: Some(chats.into_iter().collect()),
     }
+}
+
+fn titles(peers: &Peers) -> std::collections::BTreeMap<String, String> {
+    peers
+        .keys()
+        .map(|key| (key.clone(), format!("Chat {}", &key["chat:".len()..])))
+        .collect()
+}
+
+fn snapshot(folder: Folder) -> String {
+    let titles = titles(folder.chats.as_ref().unwrap());
+    crate::snapshot(&folder.with_titles(&titles))
 }
 
 async fn request(
@@ -115,8 +135,12 @@ async fn call(router: &Router, token: &str, name: &str, arguments: Value) -> Val
 #[tokio::test]
 async fn only_approved_current_chats_can_be_read_or_written() {
     let initial = folder([chat(1), chat(2)]);
+    let unrelated = Folder {
+        id: 3,
+        ..folder([chat(100)])
+    };
     let fake = Arc::new(Fake {
-        folders: Mutex::new(Some(vec![initial.clone()])),
+        folders: Mutex::new(Some(vec![initial.clone(), unrelated.clone()])),
         ..Fake::default()
     });
     let store = Arc::new(Store::open(std::path::Path::new(":memory:")).await.unwrap());
@@ -162,6 +186,10 @@ async fn only_approved_current_chats_can_be_read_or_written() {
         page["result"]["structuredContent"]["next_after_chat_key"],
         "chat:1"
     );
+    assert_eq!(
+        page["result"]["structuredContent"]["chats"][0]["title"],
+        "Chat 1"
+    );
     let page = call(
         &router,
         &ro,
@@ -175,7 +203,7 @@ async fn only_approved_current_chats_can_be_read_or_written() {
     );
     assert!(page["result"]["structuredContent"]["next_after_chat_key"].is_null());
 
-    *fake.folders.lock().unwrap() = Some(vec![folder([chat(1), chat(3)])]);
+    *fake.folders.lock().unwrap() = Some(vec![folder([chat(1), chat(3)]), unrelated]);
     for key in ["chat:2", "chat:3", "chat:100"] {
         assert!(
             call(&router, &rw, "read_messages", json!({"chat_key":key}))
@@ -232,6 +260,10 @@ async fn only_approved_current_chats_can_be_read_or_written() {
         .contains("telegram_unavailable")
     );
     assert_eq!(fake.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *fake.title_requests.lock().unwrap(),
+        [vec!["chat:1".to_owned()], vec!["chat:2".to_owned()]]
+    );
     store
         .revoke(store.authenticate(&rw).await.unwrap().unwrap().id)
         .await
@@ -277,7 +309,7 @@ async fn admin_requires_same_origin_and_current_preview() {
                 .unwrap(),
         )
     };
-    let issue = format!("folder_id=2&snapshot={}", crate::snapshot(&initial));
+    let issue = format!("folder_id=2&snapshot={}", snapshot(initial));
     assert_eq!(
         post("/tokens", "https://elsewhere.example.com", issue.clone())
             .await
@@ -296,7 +328,7 @@ async fn admin_requires_same_origin_and_current_preview() {
     assert!(store.list().await.unwrap().is_empty());
     let current = format!(
         "folder_id=2&snapshot={}&can_send=true",
-        crate::snapshot(&folder([chat(1), chat(2)]))
+        snapshot(folder([chat(1), chat(2)]))
     );
     let res = post("/tokens", "https://admin.example.com", current)
         .await

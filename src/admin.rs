@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::{Result, ensure};
 use axum::{
     Form, Router,
     body::Body,
@@ -14,7 +15,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::{App, Folder, Grant, snapshot};
+use crate::{App, Folder, Grant, Peers, snapshot};
 
 #[derive(Clone)]
 struct AdminState {
@@ -117,7 +118,7 @@ async fn index(State(state): State<Arc<AdminState>>) -> Response {
     let mut body = String::from(
         "<h1>Telegram access</h1><section><h2>Issue token</h2><p>Select a folder and review its exact approved chat set.</p>",
     );
-    match state.app.folders().await {
+    match folder_previews(&state.app).await {
         Ok(folders) if folders.is_empty() => body.push_str("<p>No custom folders found.</p>"),
         Ok(folders) => folders.iter().for_each(|f| render_folder(&mut body, f)),
         Err(_) => body.push_str("<p>Telegram unavailable. You can still revoke tokens below.</p>"),
@@ -133,7 +134,24 @@ async fn index(State(state): State<Arc<AdminState>>) -> Response {
     page(body)
 }
 
-fn render_folder(body: &mut String, folder: &Folder) {
+async fn folder_previews(app: &App) -> Result<Vec<Folder<String>>> {
+    let folders = app.folders().await?;
+    let mut peers = Peers::new();
+    for chats in folders.iter().filter_map(|folder| folder.chats.as_ref()) {
+        for (key, peer) in chats {
+            if let Some(previous) = peers.insert(key.clone(), peer.clone()) {
+                ensure!(previous == *peer, "conflicting Telegram folder peers");
+            }
+        }
+    }
+    let titles = app.chat_titles(&peers).await?;
+    Ok(folders
+        .into_iter()
+        .map(|folder| folder.with_titles(&titles))
+        .collect())
+}
+
+fn render_folder(body: &mut String, folder: &Folder<String>) {
     let title = escape(&folder.title);
     match &folder.chats {
         None => body.push_str(&format!("<article><h3>{title}</h3><p class=\"muted\">Unsupported: use a custom folder with explicitly added chats and no automatic rules.</p></article>")),
@@ -141,7 +159,7 @@ fn render_folder(body: &mut String, folder: &Folder) {
             let digest = escape(&snapshot(folder));
             body.push_str(&format!("<article><h3>{title}</h3><form method=\"post\" action=\"/tokens\"><input type=\"hidden\" name=\"folder_id\" value=\"{}\"><input type=\"hidden\" name=\"snapshot\" value=\"{digest}\"><ul class=\"chats\">", folder.id));
             if chats.is_empty() { body.push_str("<li class=\"muted\">No chats in this folder</li>"); }
-            for (key, chat) in chats { body.push_str(&format!("<li>{} <small class=\"muted\">{}</small></li>", escape(&chat.title), escape(key))); }
+            for (key, title) in chats { body.push_str(&format!("<li>{} <small class=\"muted\">{}</small></li>", escape(title), escape(key))); }
             body.push_str("</ul><label class=\"permission\"><input type=\"checkbox\" name=\"can_send\" value=\"true\"> Allow sending messages</label><button type=\"submit\">Issue 30-day token</button></form></article>");
         }
     }
@@ -175,7 +193,7 @@ struct IssueForm {
 }
 
 async fn issue(State(state): State<Arc<AdminState>>, Form(form): Form<IssueForm>) -> Response {
-    let folders = match state.app.folders().await {
+    let folders = match folder_previews(&state.app).await {
         Ok(v) => v,
         Err(_) => {
             return error_page(

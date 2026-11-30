@@ -32,19 +32,37 @@ impl App {
     async fn folders(&self) -> Result<Vec<Folder>> {
         tokio::time::timeout(TELEGRAM_TIMEOUT, self.tg.folders()).await?
     }
+
+    async fn chat_titles(&self, peers: &Peers) -> Result<BTreeMap<String, String>> {
+        tokio::time::timeout(TELEGRAM_TIMEOUT, self.tg.chat_titles(peers)).await?
+    }
 }
 
-#[derive(Clone)]
-struct Chat {
-    title: String,
-    peer: InputPeer,
-}
+type Peers = BTreeMap<String, InputPeer>;
 
 #[derive(Clone)]
-struct Folder {
+struct Folder<T = InputPeer> {
     id: i32,
     title: String,
-    chats: Option<BTreeMap<String, Chat>>,
+    chats: Option<BTreeMap<String, T>>,
+}
+
+impl Folder {
+    fn with_titles(self, titles: &BTreeMap<String, String>) -> Folder<String> {
+        Folder {
+            id: self.id,
+            title: self.title,
+            chats: self.chats.and_then(|chats| {
+                chats
+                    .into_keys()
+                    .map(|key| {
+                        let title = titles.get(&key)?.clone();
+                        Some((key, title))
+                    })
+                    .collect()
+            }),
+        }
+    }
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -63,16 +81,17 @@ struct Page {
 #[async_trait]
 trait Telegram: Send + Sync {
     async fn folders(&self) -> Result<Vec<Folder>>;
+    async fn chat_titles(&self, peers: &Peers) -> Result<BTreeMap<String, String>>;
     async fn read(&self, peer: InputPeer, before: Option<i32>, limit: usize) -> Result<Page>;
     async fn send(&self, peer: InputPeer, text: String) -> Result<i32>;
 }
 
-fn snapshot(folder: &Folder) -> String {
+fn snapshot(folder: &Folder<String>) -> String {
     let mut digest = Sha256::new();
     digest.update(folder.id.to_be_bytes());
     if let Some(chats) = &folder.chats {
-        for (key, chat) in chats {
-            for value in [key, &chat.title] {
+        for (key, title) in chats {
+            for value in [key, title] {
                 digest.update(value.len().to_be_bytes());
                 digest.update(value.as_bytes());
             }

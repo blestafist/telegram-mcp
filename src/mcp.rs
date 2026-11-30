@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     Router,
@@ -7,6 +7,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
+use grammers_client::tl::enums::InputPeer;
 use rmcp::{
     ErrorData, ServerHandler,
     handler::server::{
@@ -23,7 +24,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{App, Chat, Grant, Page, TELEGRAM_TIMEOUT};
+use crate::{App, Grant, Page, Peers, TELEGRAM_TIMEOUT};
 
 pub(crate) fn router(app: App, host: String) -> Router {
     let mcp = Mcp {
@@ -145,20 +146,31 @@ impl Mcp {
     ) -> Result<Json<ChatPage>, ErrorData> {
         let grant = grant(&parts)?;
         let limit = limit(args.limit, 50, 100)?;
-        let mut chats: Vec<_> = self
+        let mut peers: Peers = self
             .allowed(grant)
             .await?
             .into_iter()
             .filter(|(key, _)| args.after_chat_key.as_ref().is_none_or(|after| key > after))
             .take(limit + 1)
-            .map(|(chat_key, Chat { title, .. })| ChatSummary { chat_key, title })
             .collect();
-        let next_after_chat_key = if chats.len() > limit {
-            chats.pop();
-            chats.last().map(|chat| chat.chat_key.clone())
+        let next_after_chat_key = if peers.len() > limit {
+            peers.pop_last();
+            peers.last_key_value().map(|(key, _)| key.clone())
         } else {
             None
         };
+        let mut titles = self
+            .app
+            .chat_titles(&peers)
+            .await
+            .map_err(|_| telegram_unavailable())?;
+        let chats = peers
+            .into_keys()
+            .map(|chat_key| {
+                let title = titles.remove(&chat_key).ok_or_else(folder_unavailable)?;
+                Ok(ChatSummary { chat_key, title })
+            })
+            .collect::<Result<_, ErrorData>>()?;
         Ok(Json(ChatPage {
             chats,
             next_after_chat_key,
@@ -182,10 +194,10 @@ impl Mcp {
                 None,
             ));
         }
-        let chat = self.chat(grant, &args.chat_key).await?;
+        let peer = self.peer(grant, &args.chat_key).await?;
         let page = tokio::time::timeout(
             TELEGRAM_TIMEOUT,
-            self.app.tg.read(chat.peer, args.before_message_id, limit),
+            self.app.tg.read(peer, args.before_message_id, limit),
         )
         .await
         .map_err(|_| telegram_unavailable())?
@@ -217,19 +229,18 @@ impl Mcp {
                 None,
             ));
         }
-        let chat = self.chat(grant, &args.chat_key).await?;
+        let peer = self.peer(grant, &args.chat_key).await?;
         let uncertain = || {
             ErrorData::internal_error("send_unconfirmed: check chat history before retrying", None)
         };
-        let message_id =
-            tokio::time::timeout(TELEGRAM_TIMEOUT, self.app.tg.send(chat.peer, args.text))
-                .await
-                .map_err(|_| uncertain())?
-                .map_err(|_| uncertain())?;
+        let message_id = tokio::time::timeout(TELEGRAM_TIMEOUT, self.app.tg.send(peer, args.text))
+            .await
+            .map_err(|_| uncertain())?
+            .map_err(|_| uncertain())?;
         Ok(Json(Receipt { message_id }))
     }
 
-    async fn allowed(&self, grant: &Grant) -> Result<BTreeMap<String, Chat>, ErrorData> {
+    async fn allowed(&self, grant: &Grant) -> Result<Peers, ErrorData> {
         let folders = self
             .app
             .folders()
@@ -239,12 +250,12 @@ impl Mcp {
             .into_iter()
             .find(|f| f.id == grant.folder_id)
             .and_then(|f| f.chats)
-            .ok_or_else(|| ErrorData::invalid_params("folder_unavailable", None))?;
+            .ok_or_else(folder_unavailable)?;
         chats.retain(|key, _| grant.chats.binary_search(key).is_ok());
         Ok(chats)
     }
 
-    async fn chat(&self, grant: &Grant, key: &str) -> Result<Chat, ErrorData> {
+    async fn peer(&self, grant: &Grant, key: &str) -> Result<InputPeer, ErrorData> {
         self.allowed(grant)
             .await?
             .remove(key)
@@ -270,6 +281,10 @@ fn limit(value: Option<usize>, default: usize, max: usize) -> Result<usize, Erro
 
 fn telegram_unavailable() -> ErrorData {
     ErrorData::internal_error("telegram_unavailable", None)
+}
+
+fn folder_unavailable() -> ErrorData {
+    ErrorData::invalid_params("folder_unavailable", None)
 }
 
 fn grant(parts: &axum::http::request::Parts) -> Result<&Grant, ErrorData> {

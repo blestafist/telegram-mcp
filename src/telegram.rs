@@ -11,7 +11,7 @@ use grammers_mtsender::{ConnectionParams, NoRetries, SenderPool};
 use grammers_session::{storages::SqliteSession, types::PeerId};
 use tl::enums::{DialogFilter, InputPeer, TextWithEntities, Update, Updates};
 
-use crate::{Chat, Folder, Message, Page, Telegram};
+use crate::{Folder, Message, Page, Peers, Telegram};
 
 pub(crate) struct Live {
     client: Client,
@@ -77,8 +77,116 @@ impl Live {
         println!("Telegram session authorized.");
         Ok(())
     }
+}
 
-    async fn titles(&self, peers: BTreeMap<&str, &InputPeer>) -> Result<BTreeMap<String, String>> {
+fn take_chats(result: tl::enums::messages::Chats) -> Vec<tl::enums::Chat> {
+    match result {
+        tl::enums::messages::Chats::Chats(result) => result.chats,
+        tl::enums::messages::Chats::Slice(result) => result.chats,
+    }
+}
+
+fn direct_peer(peer: &InputPeer) -> Option<(&'static str, PeerId)> {
+    match peer {
+        InputPeer::User(user) if user.access_hash != 0 => {
+            Some(("user", PeerId::user(user.user_id)?))
+        }
+        InputPeer::Chat(chat) => Some(("chat", PeerId::chat(chat.chat_id)?)),
+        InputPeer::Channel(channel) if channel.access_hash != 0 => {
+            Some(("channel", PeerId::channel(channel.channel_id)?))
+        }
+        // Self has no bare ID and may alias an included or excluded user.
+        _ => None,
+    }
+}
+
+fn chat_key(peer: &InputPeer) -> Option<String> {
+    let (kind, id) = direct_peer(peer)?;
+    Some(format!("{kind}:{}", id.bare_id()?))
+}
+
+fn explicit_members(filter: &tl::types::DialogFilter) -> Option<Peers> {
+    if filter.contacts
+        || filter.non_contacts
+        || filter.groups
+        || filter.broadcasts
+        || filter.bots
+        || filter.exclude_muted
+        || filter.exclude_read
+        || filter.exclude_archived
+    {
+        return None;
+    }
+    let excluded = filter
+        .exclude_peers
+        .iter()
+        .map(chat_key)
+        .collect::<Option<BTreeSet<_>>>()?;
+    let mut members = Peers::new();
+    for peer in filter.include_peers.iter().chain(&filter.pinned_peers) {
+        let key = chat_key(peer)?;
+        if excluded.contains(&key) {
+            continue;
+        }
+        if let Some(existing) = members.insert(key, peer.clone())
+            && existing != *peer
+        {
+            return None;
+        }
+    }
+    Some(members)
+}
+
+fn folder(filter: DialogFilter) -> Option<Folder> {
+    let (id, TextWithEntities::Entities(title), chats) = match filter {
+        DialogFilter::Filter(filter) => {
+            let chats = explicit_members(&filter);
+            (filter.id, filter.title, chats)
+        }
+        DialogFilter::Chatlist(filter) => (filter.id, filter.title, None),
+        DialogFilter::Default => return None,
+    };
+    Some(Folder {
+        id,
+        title: title.text,
+        chats,
+    })
+}
+
+fn send_receipt(updates: Updates, random_id: i64) -> Option<i32> {
+    let updates = match &updates {
+        Updates::UpdateShortSentMessage(message) => return (message.id > 0).then_some(message.id),
+        Updates::Updates(updates) => &updates.updates[..],
+        Updates::Combined(updates) => &updates.updates[..],
+        Updates::UpdateShort(update) => std::slice::from_ref(&update.update),
+        _ => return None,
+    };
+    let mut ids = updates.iter().filter_map(|update| match update {
+        Update::MessageId(message) if message.random_id == random_id => Some(message.id),
+        _ => None,
+    });
+    let id = ids.next()?;
+    (id > 0 && ids.next().is_none()).then_some(id)
+}
+
+#[async_trait::async_trait]
+impl Telegram for Live {
+    async fn folders(&self) -> Result<Vec<Folder>> {
+        let tl::enums::messages::DialogFilters::Filters(filters) = self
+            .client
+            .invoke(&tl::functions::messages::GetDialogFilters {})
+            .await
+            .context("fetch Telegram dialog filters")?;
+        let folders: Vec<_> = filters.filters.into_iter().filter_map(folder).collect();
+        let mut ids = BTreeSet::new();
+        ensure!(
+            folders.iter().all(|folder| ids.insert(folder.id)),
+            "duplicate Telegram folder ID"
+        );
+        Ok(folders)
+    }
+
+    async fn chat_titles(&self, peers: &Peers) -> Result<BTreeMap<String, String>> {
         let mut users = Vec::new();
         let mut groups = Vec::new();
         let mut channels = Vec::new();
@@ -101,7 +209,6 @@ impl Live {
             }
         }
 
-        // Request metadata only for supported folders' explicit members, after exclusions.
         let mut titles = BTreeMap::new();
         for chunk in users.chunks(100) {
             for user in self
@@ -153,153 +260,13 @@ impl Live {
                 }
             }
         }
-        titles.retain(|key, _| peers.contains_key(key.as_str()));
+        titles.retain(|key, title| {
+            if title.trim().is_empty() {
+                title.clone_from(key);
+            }
+            peers.contains_key(key)
+        });
         Ok(titles)
-    }
-}
-
-fn take_chats(result: tl::enums::messages::Chats) -> Vec<tl::enums::Chat> {
-    match result {
-        tl::enums::messages::Chats::Chats(result) => result.chats,
-        tl::enums::messages::Chats::Slice(result) => result.chats,
-    }
-}
-
-fn direct_peer(peer: &InputPeer) -> Option<(&'static str, PeerId)> {
-    match peer {
-        InputPeer::User(user) if user.access_hash != 0 => {
-            Some(("user", PeerId::user(user.user_id)?))
-        }
-        InputPeer::Chat(chat) => Some(("chat", PeerId::chat(chat.chat_id)?)),
-        InputPeer::Channel(channel) if channel.access_hash != 0 => {
-            Some(("channel", PeerId::channel(channel.channel_id)?))
-        }
-        // Self has no bare ID and may alias an included or excluded user.
-        _ => None,
-    }
-}
-
-fn chat_key(peer: &InputPeer) -> Option<String> {
-    let (kind, id) = direct_peer(peer)?;
-    Some(format!("{kind}:{}", id.bare_id()?))
-}
-
-fn explicit_members(filter: &tl::types::DialogFilter) -> Option<BTreeMap<String, Chat>> {
-    if filter.contacts
-        || filter.non_contacts
-        || filter.groups
-        || filter.broadcasts
-        || filter.bots
-        || filter.exclude_muted
-        || filter.exclude_read
-        || filter.exclude_archived
-    {
-        return None;
-    }
-    let excluded = filter
-        .exclude_peers
-        .iter()
-        .map(chat_key)
-        .collect::<Option<BTreeSet<_>>>()?;
-    let mut members = BTreeMap::<String, Chat>::new();
-    for peer in filter.include_peers.iter().chain(&filter.pinned_peers) {
-        let key = chat_key(peer)?;
-        if excluded.contains(&key) {
-            continue;
-        }
-        if let Some(existing) = members.get(&key) {
-            if &existing.peer != peer {
-                return None;
-            }
-        } else {
-            members.insert(
-                key,
-                Chat {
-                    title: String::new(),
-                    peer: peer.clone(),
-                },
-            );
-        }
-    }
-    Some(members)
-}
-
-fn folder(filter: DialogFilter) -> Option<Folder> {
-    let (id, TextWithEntities::Entities(title), chats) = match filter {
-        DialogFilter::Filter(filter) => {
-            let chats = explicit_members(&filter);
-            (filter.id, filter.title, chats)
-        }
-        DialogFilter::Chatlist(filter) => (filter.id, filter.title, None),
-        DialogFilter::Default => return None,
-    };
-    Some(Folder {
-        id,
-        title: title.text,
-        chats,
-    })
-}
-
-fn send_receipt(updates: Updates, random_id: i64) -> Option<i32> {
-    let updates = match &updates {
-        Updates::UpdateShortSentMessage(message) => return (message.id > 0).then_some(message.id),
-        Updates::Updates(updates) => &updates.updates[..],
-        Updates::Combined(updates) => &updates.updates[..],
-        Updates::UpdateShort(update) => std::slice::from_ref(&update.update),
-        _ => return None,
-    };
-    let mut ids = updates.iter().filter_map(|update| match update {
-        Update::MessageId(message) if message.random_id == random_id => Some(message.id),
-        _ => None,
-    });
-    let id = ids.next()?;
-    (id > 0 && ids.next().is_none()).then_some(id)
-}
-
-#[async_trait::async_trait]
-impl Telegram for Live {
-    async fn folders(&self) -> Result<Vec<Folder>> {
-        let tl::enums::messages::DialogFilters::Filters(filters) = self
-            .client
-            .invoke(&tl::functions::messages::GetDialogFilters {})
-            .await
-            .context("fetch Telegram dialog filters")?;
-        let mut folders: Vec<_> = filters.filters.into_iter().filter_map(folder).collect();
-        let mut ids = BTreeSet::new();
-        ensure!(
-            folders.iter().all(|folder| ids.insert(folder.id)),
-            "duplicate Telegram folder ID"
-        );
-
-        let mut peers = BTreeMap::new();
-        for chats in folders.iter().filter_map(|folder| folder.chats.as_ref()) {
-            for (key, chat) in chats {
-                if let Some(previous) = peers.insert(key.as_str(), &chat.peer) {
-                    ensure!(previous == &chat.peer, "conflicting Telegram folder peers");
-                }
-            }
-        }
-        let titles = self
-            .titles(peers)
-            .await
-            .context("resolve Telegram folder peers")?;
-        for folder in &mut folders {
-            if let Some(chats) = &mut folder.chats {
-                if chats.keys().any(|key| !titles.contains_key(key)) {
-                    folder.chats = None;
-                    continue;
-                }
-                for (key, chat) in chats {
-                    let title = &titles[key];
-                    chat.title = if title.trim().is_empty() {
-                        key.clone()
-                    } else {
-                        title.clone()
-                    };
-                }
-            }
-        }
-        Ok(folders)
     }
 
     async fn read(&self, peer: InputPeer, before: Option<i32>, limit: usize) -> Result<Page> {
