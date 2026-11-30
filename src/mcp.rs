@@ -230,18 +230,11 @@ impl Mcp {
     }
 
     async fn allowed(&self, grant: &Grant) -> Result<BTreeMap<String, Chat>, ErrorData> {
-        let folders = self
-            .app
-            .folders()
+        self.app
+            .approved_chats(grant)
             .await
-            .map_err(|_| telegram_unavailable())?;
-        let mut chats = folders
-            .into_iter()
-            .find(|f| f.id == grant.folder_id)
-            .and_then(|f| f.chats)
-            .ok_or_else(|| ErrorData::invalid_params("folder_unavailable", None))?;
-        chats.retain(|key, _| grant.chats.binary_search(key).is_ok());
-        Ok(chats)
+            .map_err(|_| telegram_unavailable())?
+            .ok_or_else(|| ErrorData::invalid_params("folder_unavailable", None))
     }
 
     async fn chat(&self, grant: &Grant, key: &str) -> Result<Chat, ErrorData> {
