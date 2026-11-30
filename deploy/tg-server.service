@@ -1,0 +1,21 @@
+[Unit]
+Description=Telegram MCP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tg-mcp
+Group=tg-mcp
+EnvironmentFile=/etc/tg-mcp/tg-server.env
+Environment=TG_DATA_DIR=/var/lib/tg-mcp
+ExecStart=/opt/tg-mcp/tg-server serve
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/tg-mcp
+
+[Install]
+WantedBy=multi-user.target
