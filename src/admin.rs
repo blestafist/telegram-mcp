@@ -14,7 +14,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::{App, Folder, Grant, snapshot};
+use crate::{App, Folder, Grant, snapshot, store::now};
 
 #[derive(Clone)]
 struct AdminState {
@@ -123,11 +123,17 @@ async fn index(State(state): State<Arc<AdminState>>) -> Response {
         Err(_) => body.push_str("<p>Telegram unavailable. You can still revoke tokens below.</p>"),
     }
     body.push_str("</section><section><h2>Tokens</h2><div class=\"tokens\">");
+    let Ok(now) = now() else {
+        return error_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not load token status.",
+        );
+    };
     if grants.is_empty() {
         body.push_str("<p>No tokens issued yet.</p>");
     }
     for grant in grants {
-        render_grant(&mut body, grant);
+        render_grant(&mut body, grant, now);
     }
     body.push_str("</div></section>");
     page(body)
@@ -147,8 +153,15 @@ fn render_folder(body: &mut String, folder: &Folder) {
     }
 }
 
-fn render_grant(body: &mut String, grant: Grant) {
-    let state = if grant.revoked { "Revoked" } else { "Active" };
+fn render_grant(body: &mut String, grant: Grant, now: i64) {
+    let expired = grant.expires_at <= now;
+    let state = if grant.revoked {
+        "Revoked"
+    } else if expired {
+        "Expired"
+    } else {
+        "Active"
+    };
     body.push_str(&format!(
         "<article><h3>Token {}</h3><p>Folder {} · {} · {} · expires {}</p>",
         grant.id,
@@ -161,7 +174,7 @@ fn render_grant(body: &mut String, grant: Grant) {
         state,
         grant.expires_at
     ));
-    if !grant.revoked {
+    if !grant.revoked && !expired {
         body.push_str(&format!("<form method=\"post\" action=\"/tokens/{}/revoke\"><button class=\"danger\" type=\"submit\">Revoke</button></form>", grant.id));
     }
     body.push_str("</article>");
@@ -247,4 +260,32 @@ async fn stylesheet() -> Response<Body> {
         HeaderValue::from_static("text/css; charset=utf-8"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_status_and_actions_match_expiration_and_revocation() {
+        for (now, revoked, status, can_revoke) in [
+            (9, false, "Active", true),
+            (10, false, "Expired", false),
+            (11, false, "Expired", false),
+            (10, true, "Revoked", false),
+        ] {
+            let grant = Grant {
+                id: 1,
+                folder_id: 2,
+                can_send: false,
+                expires_at: 10,
+                revoked,
+                chats: vec![],
+            };
+            let mut body = String::new();
+            render_grant(&mut body, grant, now);
+            assert!(body.contains(&format!(" · {status} · ")));
+            assert_eq!(body.contains("/tokens/1/revoke"), can_revoke);
+        }
+    }
 }

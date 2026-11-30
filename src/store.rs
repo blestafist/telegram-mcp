@@ -108,7 +108,7 @@ fn grant(r: &Row) -> Result<Grant> {
     })
 }
 
-fn now() -> Result<i64> {
+pub(crate) fn now() -> Result<i64> {
     Ok(SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs()
