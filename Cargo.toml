@@ -1,0 +1,27 @@
+[package]
+name = "tg-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+getrandom = "0.4"
+grammers-client = "0.12"
+grammers-mtsender = "0.12"
+grammers-session = "0.12"
+hex = "0.4"
+libsql = { version = "0.10", default-features = false, features = ["core"] }
+rmcp = { version = "3.12", features = ["transport-streamable-http-server"] }
+rpassword = "7"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
