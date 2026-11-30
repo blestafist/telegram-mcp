@@ -16,6 +16,7 @@ use crate::{Folder, Store, Telegram};
 #[derive(Default)]
 struct Fake {
     folders: Mutex<Option<Vec<Folder>>>,
+    unavailable_title: Mutex<Option<String>>,
     reads: AtomicUsize,
     sends: AtomicUsize,
 }
@@ -28,6 +29,26 @@ impl Telegram for Fake {
             .unwrap()
             .clone()
             .ok_or_else(|| anyhow::anyhow!("offline"))
+    }
+
+    async fn titles(&self, peers: BTreeMap<&str, &InputPeer>) -> Result<BTreeMap<String, String>> {
+        ensure!(
+            self.unavailable_title
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|key| !peers.contains_key(key.as_str())),
+            "peer metadata unavailable"
+        );
+        peers
+            .into_iter()
+            .map(|(key, peer)| {
+                let InputPeer::Chat(group) = peer else {
+                    anyhow::bail!("unexpected peer")
+                };
+                Ok((key.to_owned(), format!("Chat {}", group.chat_id)))
+            })
+            .collect()
     }
     async fn read(&self, _: InputPeer, _: Option<i32>, _: usize) -> Result<Page> {
         self.reads.fetch_add(1, Ordering::SeqCst);
@@ -242,6 +263,65 @@ async fn only_approved_current_chats_can_be_read_or_written() {
             .0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn mcp_resolves_metadata_only_for_approved_current_chats() {
+    let approved = folder([chat(1)]);
+    let current = folder([chat(1), chat(2)]);
+    let unrelated = Folder {
+        id: 3,
+        ..folder([chat(3)])
+    };
+    let fake = Arc::new(Fake {
+        folders: Mutex::new(Some(vec![current, unrelated])),
+        ..Fake::default()
+    });
+    let store = Arc::new(Store::open(std::path::Path::new(":memory:")).await.unwrap());
+    let token = store
+        .issue(2, &approved.chats.unwrap(), true)
+        .await
+        .unwrap();
+    let router = router(
+        App {
+            tg: fake.clone(),
+            store,
+        },
+        "mcp.example.com".into(),
+    );
+
+    for key in ["chat:2", "chat:3"] {
+        *fake.unavailable_title.lock().unwrap() = Some(key.into());
+        let page = call(&router, &token, "list_chats", json!({})).await;
+        assert_eq!(
+            page["result"]["structuredContent"]["chats"],
+            json!([{"chat_key":"chat:1","title":"Chat 1"}])
+        );
+        let result = call(&router, &token, "read_messages", json!({"chat_key":key})).await;
+        assert!(result.to_string().contains("chat_not_found"));
+    }
+    assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
+
+    *fake.unavailable_title.lock().unwrap() = Some("chat:3".into());
+    let result = call(
+        &router,
+        &token,
+        "read_messages",
+        json!({"chat_key":"chat:1"}),
+    )
+    .await;
+    assert!(result["result"]["structuredContent"]["messages"].is_array());
+
+    *fake.unavailable_title.lock().unwrap() = Some("chat:1".into());
+    let result = call(
+        &router,
+        &token,
+        "read_messages",
+        json!({"chat_key":"chat:1"}),
+    )
+    .await;
+    assert!(result.to_string().contains("telegram_unavailable"));
+    assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

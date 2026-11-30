@@ -77,85 +77,6 @@ impl Live {
         println!("Telegram session authorized.");
         Ok(())
     }
-
-    async fn titles(&self, peers: BTreeMap<&str, &InputPeer>) -> Result<BTreeMap<String, String>> {
-        let mut users = Vec::new();
-        let mut groups = Vec::new();
-        let mut channels = Vec::new();
-        for peer in peers.values() {
-            match peer {
-                InputPeer::User(user) => {
-                    users.push(tl::enums::InputUser::User(tl::types::InputUser {
-                        user_id: user.user_id,
-                        access_hash: user.access_hash,
-                    }))
-                }
-                InputPeer::Chat(group) => groups.push(group.chat_id),
-                InputPeer::Channel(channel) => {
-                    channels.push(tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                        channel_id: channel.channel_id,
-                        access_hash: channel.access_hash,
-                    }))
-                }
-                _ => bail!("unsupported Telegram peer"),
-            }
-        }
-
-        // Request metadata only for supported folders' explicit members, after exclusions.
-        let mut titles = BTreeMap::new();
-        for chunk in users.chunks(100) {
-            for user in self
-                .client
-                .invoke(&tl::functions::users::GetUsers { id: chunk.to_vec() })
-                .await?
-            {
-                if let tl::enums::User::User(user) = user
-                    && !user.deleted
-                {
-                    let name = [user.first_name, user.last_name]
-                        .into_iter()
-                        .flatten()
-                        .filter(|part| !part.trim().is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    titles.insert(format!("user:{}", user.id), name);
-                }
-            }
-        }
-        for chunk in groups.chunks(100) {
-            let result = self
-                .client
-                .invoke(&tl::functions::messages::GetChats { id: chunk.to_vec() })
-                .await?;
-            for chat in take_chats(result) {
-                if let tl::enums::Chat::Chat(chat) = chat
-                    && !chat.deactivated
-                    && chat.migrated_to.is_none()
-                {
-                    titles.insert(format!("chat:{}", chat.id), chat.title);
-                }
-            }
-        }
-        for chunk in channels.chunks(100) {
-            let result = self
-                .client
-                .invoke(&tl::functions::channels::GetChannels { id: chunk.to_vec() })
-                .await?;
-            for chat in take_chats(result) {
-                match chat {
-                    tl::enums::Chat::Channel(channel) => {
-                        titles.insert(format!("channel:{}", channel.id), channel.title);
-                    }
-                    tl::enums::Chat::Community(community) => {
-                        titles.insert(format!("channel:{}", community.id), community.title);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        titles.retain(|key, _| peers.contains_key(key.as_str()));
-        Ok(titles)
-    }
 }
 
 fn take_chats(result: tl::enums::messages::Chats) -> Vec<tl::enums::Chat> {
@@ -264,42 +185,93 @@ impl Telegram for Live {
             .invoke(&tl::functions::messages::GetDialogFilters {})
             .await
             .context("fetch Telegram dialog filters")?;
-        let mut folders: Vec<_> = filters.filters.into_iter().filter_map(folder).collect();
+        let folders: Vec<_> = filters.filters.into_iter().filter_map(folder).collect();
         let mut ids = BTreeSet::new();
         ensure!(
             folders.iter().all(|folder| ids.insert(folder.id)),
             "duplicate Telegram folder ID"
         );
 
-        let mut peers = BTreeMap::new();
-        for chats in folders.iter().filter_map(|folder| folder.chats.as_ref()) {
-            for (key, chat) in chats {
-                if let Some(previous) = peers.insert(key.as_str(), &chat.peer) {
-                    ensure!(previous == &chat.peer, "conflicting Telegram folder peers");
-                }
-            }
-        }
-        let titles = self
-            .titles(peers)
-            .await
-            .context("resolve Telegram folder peers")?;
-        for folder in &mut folders {
-            if let Some(chats) = &mut folder.chats {
-                if chats.keys().any(|key| !titles.contains_key(key)) {
-                    folder.chats = None;
-                    continue;
-                }
-                for (key, chat) in chats {
-                    let title = &titles[key];
-                    chat.title = if title.trim().is_empty() {
-                        key.clone()
-                    } else {
-                        title.clone()
-                    };
-                }
-            }
-        }
         Ok(folders)
+    }
+
+    async fn titles(&self, peers: BTreeMap<&str, &InputPeer>) -> Result<BTreeMap<String, String>> {
+        let mut users = Vec::new();
+        let mut groups = Vec::new();
+        let mut channels = Vec::new();
+        for peer in peers.values() {
+            match peer {
+                InputPeer::User(user) => {
+                    users.push(tl::enums::InputUser::User(tl::types::InputUser {
+                        user_id: user.user_id,
+                        access_hash: user.access_hash,
+                    }))
+                }
+                InputPeer::Chat(group) => groups.push(group.chat_id),
+                InputPeer::Channel(channel) => {
+                    channels.push(tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                        channel_id: channel.channel_id,
+                        access_hash: channel.access_hash,
+                    }))
+                }
+                _ => bail!("unsupported Telegram peer"),
+            }
+        }
+
+        // Request metadata only for supported folders' explicit members, after exclusions.
+        let mut titles = BTreeMap::new();
+        for chunk in users.chunks(100) {
+            for user in self
+                .client
+                .invoke(&tl::functions::users::GetUsers { id: chunk.to_vec() })
+                .await?
+            {
+                if let tl::enums::User::User(user) = user
+                    && !user.deleted
+                {
+                    let name = [user.first_name, user.last_name]
+                        .into_iter()
+                        .flatten()
+                        .filter(|part| !part.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    titles.insert(format!("user:{}", user.id), name);
+                }
+            }
+        }
+        for chunk in groups.chunks(100) {
+            let result = self
+                .client
+                .invoke(&tl::functions::messages::GetChats { id: chunk.to_vec() })
+                .await?;
+            for chat in take_chats(result) {
+                if let tl::enums::Chat::Chat(chat) = chat
+                    && !chat.deactivated
+                    && chat.migrated_to.is_none()
+                {
+                    titles.insert(format!("chat:{}", chat.id), chat.title);
+                }
+            }
+        }
+        for chunk in channels.chunks(100) {
+            let result = self
+                .client
+                .invoke(&tl::functions::channels::GetChannels { id: chunk.to_vec() })
+                .await?;
+            for chat in take_chats(result) {
+                match chat {
+                    tl::enums::Chat::Channel(channel) => {
+                        titles.insert(format!("channel:{}", channel.id), channel.title);
+                    }
+                    tl::enums::Chat::Community(community) => {
+                        titles.insert(format!("channel:{}", community.id), community.title);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        titles.retain(|key, _| peers.contains_key(key.as_str()));
+        Ok(titles)
     }
 
     async fn read(&self, peer: InputPeer, before: Option<i32>, limit: usize) -> Result<Page> {
