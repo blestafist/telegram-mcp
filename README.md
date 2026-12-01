@@ -71,8 +71,10 @@ See [`deploy/tg-server.service`](deploy/tg-server.service) for the example unit.
 
 ## Checks
 
+The **Rust checks** GitHub Actions workflow runs formatting, Clippy, and tests for pull requests and pushes to `main`. You can also start it from the Actions tab. The tests use a fake Telegram adapter and require no Telegram account or secrets.
+
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 ```
