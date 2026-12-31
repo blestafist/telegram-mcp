@@ -499,7 +499,7 @@ async fn event_wait_delivers_only_approved_current_chat_events() {
     for (arguments, error) in [
         (json!({"timeout_seconds":0}), "timeout_seconds out of range"),
         (
-            json!({"timeout_seconds":301}),
+            json!({"timeout_seconds":84601}),
             "timeout_seconds out of range",
         ),
         (json!({"chat_key":"chat:2"}), "chat_not_found"),

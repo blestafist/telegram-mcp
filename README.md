@@ -46,7 +46,7 @@ To search for text, pass a `chat_key` from `list_chats` and a non-blank `query` 
 
 Each request checks that the chat is both in the token's approved snapshot and still in the folder's current membership. Removed chats are denied immediately; newly added chats require a new token. An unsupported or unavailable folder fails closed.
 
-`event_wait` long-polls for the next new incoming Telegram message in allowed chats instead of polling history; an optional `chat_key` filters one chat. It returns `event: null` after `timeout_seconds` (default 60, max 300), so it can be restarted or run as a background task. Keep the timeout below Cloudflare's 100-second request limit. Events missed while nothing is waiting are not replayed; read history if needed.
+`event_wait` long-polls for the next new incoming Telegram message in allowed chats instead of polling history; an optional `chat_key` filters one chat. It returns `event: null` after `timeout_seconds` (default 84600, max 84600), so it can be restarted or run as a background task. A long timeout can exceed Cloudflare's 100-second request limit. Events missed while nothing is waiting are not replayed; read history if needed.
 
 Set `TG_MCP_TOKEN` in the environment of the actual OpenCode process (not merely a shell used to edit the config). Example `opencode.jsonc`:
 
