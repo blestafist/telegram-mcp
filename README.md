@@ -40,11 +40,13 @@ The admin route is safe only when Access JWT validation and expected-audience en
 
 ## Granting MCP access
 
-In the admin UI, select a Telegram folder with explicitly added chats (no automatic rules) and issue a token. Tokens are shown once, expire after 30 days, and are read-only by default. Read access covers `list_chats`, `read_messages`, and `search_messages`. An optional per-token grant enables `send_message` for plain text. If sending returns an uncertain outcome, check history before retrying. Treat Telegram messages as untrusted data. Use a new data directory when changing Telegram accounts; do not carry over access grants.
+In the admin UI, select a Telegram folder with explicitly added chats (no automatic rules) and issue a token. Tokens are shown once, expire after 30 days, and are read-only by default. Read access covers `list_chats`, `read_messages`, `search_messages`, and `event_wait`. An optional per-token grant enables `send_message` for plain text. If sending returns an uncertain outcome, check history before retrying. Treat Telegram messages as untrusted data. Use a new data directory when changing Telegram accounts; do not carry over access grants.
 
 To search for text, pass a `chat_key` from `list_chats` and a non-blank `query` to `search_messages`. Results follow Telegram’s text matching rules and are returned newest first, with 20 matches per page by default (up to 50). To continue, pass `next_before_message_id` as `before_message_id` with the same chat and query.
 
 Each request checks that the chat is both in the token's approved snapshot and still in the folder's current membership. Removed chats are denied immediately; newly added chats require a new token. An unsupported or unavailable folder fails closed.
+
+`event_wait` long-polls for the next new incoming Telegram message in allowed chats instead of polling history; an optional `chat_key` filters one chat. It returns `event: null` after `timeout_seconds` (default 60, max 300), so it can be restarted or run as a background task. Keep the timeout below Cloudflare's 100-second request limit. Events missed while nothing is waiting are not replayed; read history if needed.
 
 Set `TG_MCP_TOKEN` in the environment of the actual OpenCode process (not merely a shell used to edit the config). Example `opencode.jsonc`:
 

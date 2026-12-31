@@ -19,6 +19,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use store::{Grant, Store};
+use tokio::sync::broadcast;
 
 const TELEGRAM_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -78,6 +79,14 @@ struct Page {
     next_before_message_id: Option<i32>,
 }
 
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+struct Event {
+    chat_key: String,
+    message_id: i32,
+    sent_at: String,
+    text: Option<String>,
+}
+
 #[async_trait]
 trait Telegram: Send + Sync {
     async fn folders(&self) -> Result<Vec<Folder>>;
@@ -91,6 +100,7 @@ trait Telegram: Send + Sync {
         limit: usize,
     ) -> Result<Page>;
     async fn send(&self, peer: InputPeer, text: String) -> Result<i32>;
+    fn subscribe_events(&self) -> broadcast::Receiver<Event>;
 }
 
 fn snapshot(folder: &Folder<String>) -> String {

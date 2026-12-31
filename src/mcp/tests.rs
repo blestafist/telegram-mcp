@@ -11,12 +11,12 @@ use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use grammers_client::tl::{enums::InputPeer, types::InputPeerChat};
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 use super::*;
-use crate::{Folder, Message, Store, Telegram};
+use crate::{Event, Folder, Message, Store, Telegram};
 
-#[derive(Default)]
 struct Fake {
     folders: Mutex<Option<Vec<Folder>>>,
     title_requests: Mutex<Vec<Vec<String>>>,
@@ -24,6 +24,22 @@ struct Fake {
     reads: AtomicUsize,
     searches: Mutex<Vec<(String, Option<i32>, usize)>>,
     sends: AtomicUsize,
+    events: broadcast::Sender<Event>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        let (events, _) = broadcast::channel(64);
+        Self {
+            folders: Mutex::new(None),
+            title_requests: Mutex::new(Vec::new()),
+            unavailable_title: Mutex::new(None),
+            reads: AtomicUsize::new(0),
+            searches: Mutex::new(Vec::new()),
+            sends: AtomicUsize::new(0),
+            events,
+        }
+    }
 }
 
 #[async_trait]
@@ -85,6 +101,10 @@ impl Telegram for Fake {
         ensure!(matches!(peer, InputPeer::Chat(x) if x.chat_id == 1) && text == "hello");
         self.sends.fetch_add(1, Ordering::SeqCst);
         Ok(123)
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
     }
 }
 
@@ -212,9 +232,12 @@ async fn only_approved_current_chats_can_be_read_or_written() {
     );
     let (_, tools) = request(&router, Some(&rw), None, "tools/list", json!({})).await;
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     assert!(tools.iter().any(|tool| {
         tool["name"] == "search_messages" && tool["annotations"]["readOnlyHint"] == true
+    }));
+    assert!(tools.iter().any(|tool| {
+        tool["name"] == "event_wait" && tool["annotations"]["readOnlyHint"] == true
     }));
 
     let page = call(&router, &ro, "list_chats", json!({"limit":1})).await;
@@ -451,6 +474,129 @@ async fn search_uses_the_current_grant_and_pages_one_chat() {
         [("встречу".into(), None, 1), ("встречу".into(), Some(8), 20)]
     );
     assert!(fake.title_requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn event_wait_delivers_only_approved_current_chat_events() {
+    let approved = folder([chat(1), chat(2)]);
+    let fake = Arc::new(Fake {
+        folders: Mutex::new(Some(vec![folder([chat(1), chat(3)])])),
+        ..Fake::default()
+    });
+    let store = Arc::new(Store::open(std::path::Path::new(":memory:")).await.unwrap());
+    let token = store
+        .issue(approved.id, approved.chats.as_ref().unwrap(), false)
+        .await
+        .unwrap();
+    let router = router(
+        App {
+            tg: fake.clone(),
+            store,
+        },
+        "mcp.example.com".into(),
+    );
+
+    for (arguments, error) in [
+        (json!({"timeout_seconds":0}), "timeout_seconds out of range"),
+        (
+            json!({"timeout_seconds":301}),
+            "timeout_seconds out of range",
+        ),
+        (json!({"chat_key":"chat:2"}), "chat_not_found"),
+        (json!({"chat_key":"chat:3"}), "chat_not_found"),
+    ] {
+        let response = call(&router, &token, "event_wait", arguments).await;
+        assert!(response.to_string().contains(error), "{response}");
+    }
+
+    let waiting = {
+        let router = router.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            call(
+                &router,
+                &token,
+                "event_wait",
+                json!({"chat_key":"chat:1","timeout_seconds":5}),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while fake.events.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for (key, id) in [("chat:3", 5), ("chat:2", 6), ("chat:1", 7)] {
+        fake.events
+            .send(Event {
+                chat_key: key.into(),
+                message_id: id,
+                sent_at: "2026-01-01T00:00:00Z".into(),
+                text: Some("hello".into()),
+            })
+            .unwrap();
+    }
+    let response = waiting.await.unwrap();
+    assert_eq!(
+        response["result"]["structuredContent"]["event"],
+        json!({
+            "chat_key": "chat:1",
+            "message_id": 7,
+            "sent_at": "2026-01-01T00:00:00Z",
+            "text": "hello"
+        })
+    );
+    assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
+    assert!(fake.title_requests.lock().unwrap().is_empty());
+
+    let removed = {
+        let router = router.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            call(
+                &router,
+                &token,
+                "event_wait",
+                json!({"chat_key":"chat:1","timeout_seconds":5}),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while fake.events.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    *fake.folders.lock().unwrap() = Some(vec![folder([chat(2)])]);
+    fake.events
+        .send(Event {
+            chat_key: "chat:1".into(),
+            message_id: 8,
+            sent_at: "2026-01-01T00:00:01Z".into(),
+            text: None,
+        })
+        .unwrap();
+    let response = removed.await.unwrap();
+    assert!(
+        response.to_string().contains("chat_not_found"),
+        "{response}"
+    );
+    assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
+
+    *fake.folders.lock().unwrap() = Some(vec![folder([chat(1)])]);
+    let response = call(&router, &token, "event_wait", json!({"timeout_seconds":1})).await;
+    assert!(response["result"]["structuredContent"]["event"].is_null());
+    assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
+
+    *fake.folders.lock().unwrap() = None;
+    let response = call(&router, &token, "event_wait", json!({})).await;
+    assert!(response.to_string().contains("telegram_unavailable"));
+    assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

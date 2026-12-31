@@ -10,15 +10,21 @@ use grammers_client::{
     Client, SignInError,
     client::{ClientConfiguration, MessageIter, SearchIter},
     tl,
+    update::Update,
 };
 use grammers_mtsender::{ConnectionParams, NoRetries, SenderPool};
-use grammers_session::{storages::SqliteSession, types::PeerId};
-use tl::enums::{DialogFilter, InputPeer, TextWithEntities, Update, Updates};
+use grammers_session::{
+    storages::SqliteSession,
+    types::{PeerId, PeerKind},
+};
+use tl::enums::{DialogFilter, InputPeer, TextWithEntities, Update as RawUpdate, Updates};
+use tokio::sync::broadcast;
 
-use crate::{Folder, Message, Page, Peers, Telegram};
+use crate::{Event, Folder, Message, Page, Peers, Telegram};
 
 pub(crate) struct Live {
     client: Client,
+    events: broadcast::Sender<Event>,
 }
 
 impl Live {
@@ -28,7 +34,12 @@ impl Live {
                 .await
                 .context("open Telegram session")?,
         );
-        let SenderPool { runner, handle, .. } = SenderPool::with_configuration(
+        let SenderPool {
+            runner,
+            handle,
+            updates,
+            ..
+        } = SenderPool::with_configuration(
             session,
             api_id,
             ConnectionParams {
@@ -43,7 +54,43 @@ impl Live {
                 auto_cache_peers: false,
             },
         );
-        Ok(Self { client })
+        let (events, _) = broadcast::channel(256);
+        let event_client = client.clone();
+        let event_tx = events.clone();
+        tokio::spawn(async move {
+            let Ok(mut stream) = event_client
+                .stream_updates(
+                    updates,
+                    grammers_mtsender::UpdatesConfiguration { catch_up: false },
+                )
+                .await
+            else {
+                return;
+            };
+            loop {
+                match stream.next().await {
+                    Ok(Update::NewMessage(message)) => {
+                        if message.outgoing() {
+                            continue;
+                        }
+                        let Some(chat_key) = peer_chat_key(message.peer_id()) else {
+                            continue;
+                        };
+                        let text = message.text();
+                        let _ = event_tx.send(Event {
+                            chat_key,
+                            message_id: message.id(),
+                            sent_at: message.date().to_string(),
+                            text: (!text.is_empty()).then(|| text.to_owned()),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(grammers_mtsender::InvocationError::Dropped(_)) => break,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+                }
+            }
+        });
+        Ok(Self { client, events })
     }
 
     pub(crate) async fn authorized(&self) -> Result<bool> {
@@ -109,6 +156,15 @@ fn chat_key(peer: &InputPeer) -> Option<String> {
     Some(format!("{kind}:{}", id.bare_id()?))
 }
 
+fn peer_chat_key(peer: PeerId) -> Option<String> {
+    let kind = match peer.kind() {
+        PeerKind::User => "user",
+        PeerKind::Chat => "chat",
+        PeerKind::Channel => "channel",
+    };
+    Some(format!("{kind}:{}", peer.bare_id()?))
+}
+
 fn explicit_members(filter: &tl::types::DialogFilter) -> Option<Peers> {
     if filter.contacts
         || filter.non_contacts
@@ -166,7 +222,7 @@ fn send_receipt(updates: Updates, random_id: i64) -> Option<i32> {
         _ => return None,
     };
     let mut ids = updates.iter().filter_map(|update| match update {
-        Update::MessageId(message) if message.random_id == random_id => Some(message.id),
+        RawUpdate::MessageId(message) if message.random_id == random_id => Some(message.id),
         _ => None,
     });
     let id = ids.next()?;
@@ -175,6 +231,10 @@ fn send_receipt(updates: Updates, random_id: i64) -> Option<i32> {
 
 #[async_trait::async_trait]
 impl Telegram for Live {
+    fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
     async fn folders(&self) -> Result<Vec<Folder>> {
         let tl::enums::messages::DialogFilters::Filters(filters) = self
             .client
